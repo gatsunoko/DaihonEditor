@@ -1,4 +1,4 @@
-.ai-connection-dialog {
+.editor-dialog {
   width: min(480px, calc(100vw - 40px));
   padding: 24px;
   border: 1px solid #cbd5e1;
@@ -7,17 +7,22 @@
   box-shadow: 0 20px 60px #0f172a33;
 }
 
-.ai-connection-dialog::backdrop {
+.editor-dialog::backdrop {
   background: #0f172a66;
 }
 
-.ai-connection-dialog h2 {
+.editor-dialog h2 {
   margin: 0 0 14px;
   font-size: 20px;
 }
 
-.ai-connection-dialog p {
+.editor-dialog p {
   line-height: 1.65;
+}
+
+#loadJsonConfirmMessage {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 .ai-connection-dialog label,
@@ -30,13 +35,13 @@
   margin-top: 6px;
 }
 
-.ai-connection-actions {
+.editor-dialog-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
 }
 
-.ai-connection-actions button:disabled {
+.editor-dialog-actions button:disabled {
   opacity: 0.5;
   cursor: default;
 }

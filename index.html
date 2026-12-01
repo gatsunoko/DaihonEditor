@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>台本制作エディタ</title>
-    <link rel="stylesheet" href="styles.css?v=20261023-speaker-count-single-line">
+    <link rel="stylesheet" href="styles.css?v=20261120-project-load">
   </head>
   <body>
     <div class="app-shell">
@@ -23,11 +23,12 @@
             </button>
           </div>
           <button id="newProjectButton" type="button">新規</button>
-          <button id="saveJsonButton" type="button" title="現在のJSONへ保存。未設定の場合は新規ファイルを作成">JSON保存</button>
+          <button id="saveJsonButton" type="button" title="現在のJSONへ保存。未設定の場合は保存先を指定">JSON保存</button>
           <button id="saveJsonAsButton" type="button" title="既存ファイルを上書きせず、新しいJSONとして保存">別名保存</button>
           <button id="backupSettingsButton" type="button" title="10分ごとの世代バックアップ先を設定">バックアップ設定</button>
-          <button id="loadJsonButton" type="button">JSON読込</button>
+          <button id="loadJsonButton" type="button" title="台本エディタで保存したJSONを開く">JSON読込</button>
           <input id="loadJsonInput" type="file" accept="application/json,.json" hidden>
+          <button id="downloadPreviousJsonButton" type="button" title="切り替え前の台本をJSONでダウンロード" hidden>切替前の控え</button>
           <button id="exportTxtButton" type="button">TXT書出し</button>
           <button id="exportDocxButton" type="button">DOCX書出し</button>
           <button id="connectAiButton" type="button" aria-haspopup="dialog" aria-controls="aiConnectionDialog" aria-expanded="false">AI接続</button>
@@ -183,16 +184,26 @@
     <div class="status-notifications" aria-label="保存の通知">
       <div class="status-notice" id="saveState" role="status" hidden></div>
       <div class="status-notice" id="backupState" role="status" hidden></div>
+      <div class="status-notice" id="loadJsonState" role="status" hidden></div>
     </div>
 
-    <dialog id="aiConnectionDialog" class="ai-connection-dialog" aria-labelledby="aiConnectionTitle">
+    <dialog id="loadJsonConfirmDialog" class="editor-dialog" aria-labelledby="loadJsonConfirmTitle" aria-describedby="loadJsonConfirmMessage">
+      <h2 id="loadJsonConfirmTitle">台本を切り替える</h2>
+      <p id="loadJsonConfirmMessage"></p>
+      <form method="dialog" class="editor-dialog-actions">
+        <button id="loadJsonCancel" value="cancel" autofocus>キャンセル</button>
+        <button id="loadJsonContinue" value="open">開く</button>
+      </form>
+    </dialog>
+
+    <dialog id="aiConnectionDialog" class="editor-dialog ai-connection-dialog" aria-labelledby="aiConnectionTitle">
       <h2 id="aiConnectionTitle">AIから台本を編集</h2>
       <p>接続すると、CodexやGPT Workからこの画面の台本を読み取り・編集できます。AIの変更は保存され、Undoで取り消せます。</p>
       <p>最初の接続は最大20秒待って再試行します。接続後に通信が途切れても、自動で復帰します。台本のタブが休止した場合は、タブを表示すると復帰します。</p>
       <label for="aiServerUrl">接続先</label>
       <input id="aiServerUrl" type="url" value="http://127.0.0.1:39041" spellcheck="false" autocomplete="off">
       <p id="aiConnectionStatus" role="status" aria-live="polite">未接続</p>
-      <div class="ai-connection-actions">
+      <div class="editor-dialog-actions">
         <button id="aiConnectConfirm" type="button">接続</button>
         <button id="aiDisconnectButton" type="button" disabled>接続を解除</button>
         <button id="aiConnectionClose" type="button">閉じる</button>
@@ -200,7 +211,7 @@
     </dialog>
 
     <script src="mcp/project-edits.js?v=20261104-furigana"></script>
-    <script src="app.js?v=20261104-furigana"></script>
+    <script src="app.js?v=20261120-local-json-switch"></script>
     <script src="mcp/browser-bridge.js?v=20261020-ai-idle-2"></script>
   </body>
 </html>

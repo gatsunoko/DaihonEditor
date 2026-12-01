@@ -2,11 +2,14 @@
   "use strict";
 
   const STORAGE_KEY = "script-editor-project-v1";
+  const PREVIOUS_PROJECT_STORAGE_KEY = "script-editor-previous-project-v1";
   const UI_STORAGE_KEY = "script-editor-ui-v1";
   const JSON_SAVE_DIRECTORY_PICKER_ID = "script-json-save-dir";
   const FILE_HANDLE_DB_NAME = "script-editor-file-handles-v1";
   const FILE_HANDLE_STORE_NAME = "handles";
+  const FILE_HANDLE_OPEN_TIMEOUT = 4000;
   const JSON_SAVE_HANDLE_KEY = "last-json-save-file";
+  const JSON_READ_TIMEOUT = 15000;
   const BACKUP_DIRECTORY_HANDLE_KEY = "json-backup-directory";
   const JSON_AUTO_SAVE_DELAY = 2000;
   const STATUS_NOTICE_DURATION = 6000;
@@ -74,6 +77,8 @@
   let jsonAutoSaveQueued = false;
   let jsonAutoSavePromise = null;
   let jsonAutoSaveTargetVersion = 0;
+  let manualJsonSavePromise = null;
+  let projectSwitchInProgress = false;
   let renderTimer = 0;
   let compactSidebarQuery = null;
   let narrowSidebarQuery = null;
@@ -83,6 +88,7 @@
   let lastJsonSaveHandle = null;
   let lastJsonSaveHandleLoaded = false;
   let lastJsonSaveHandleLoadPromise = null;
+  let jsonSaveHandleWriteChain = Promise.resolve();
   let backupDirectoryHandle = null;
   let backupDirectoryHandleLoaded = false;
   let backupDirectoryHandleLoadPromise = null;
@@ -104,6 +110,7 @@
   function init() {
     cacheElements();
     project = loadProject();
+    els.downloadPreviousJsonButton.hidden = !readPreviousProjectCopy();
     uiState = loadUiState();
     activeSectionId = project.activeSectionId || project.sections[0].id;
     bindEvents();
@@ -224,6 +231,11 @@
     els.backupState = document.getElementById("backupState");
     els.loadJsonButton = document.getElementById("loadJsonButton");
     els.loadJsonInput = document.getElementById("loadJsonInput");
+    els.loadJsonState = document.getElementById("loadJsonState");
+    els.downloadPreviousJsonButton = document.getElementById("downloadPreviousJsonButton");
+    els.loadJsonConfirmDialog = document.getElementById("loadJsonConfirmDialog");
+    els.loadJsonConfirmMessage = document.getElementById("loadJsonConfirmMessage");
+    els.loadJsonContinue = document.getElementById("loadJsonContinue");
     els.exportTxtButton = document.getElementById("exportTxtButton");
     els.exportDocxButton = document.getElementById("exportDocxButton");
     els.searchInput = document.getElementById("searchInput");
@@ -377,38 +389,18 @@
       applyBodyMark({ color: "" });
       flushPendingSave();
     });
-    els.newProjectButton.addEventListener("click", async () => {
-      if (!confirm("現在の台本を閉じて新規作成しますか？")) return;
-      if (!(await saveCurrentProjectBeforeSwitch())) return;
-      clearTimeout(backupTimer);
-      backupTimer = 0;
-      forgetRememberedJsonSaveHandle();
-      project = createDefaultProject();
-      loadedJsonSourceFingerprint = "";
-      loadedJsonSourceFileIdentity = null;
-      activeSectionId = project.sections[0].id;
-      allSectionsVisible = false;
-      activeSpeakerFilter = "";
-      selectedLineIds.clear();
-      lineSelectionAnchorId = "";
-      lineDeleteUndoStack = [];
-      focusedLineId = "";
-      renderAll();
-      scheduleSave();
+    els.newProjectButton.addEventListener("click", () => {
+      if (projectSwitchInProgress || !confirm("現在の台本を閉じて新規作成しますか？")) return;
+      switchProject(createDefaultProject()).catch((error) => {
+        console.error(error);
+        alert("新規台本に切り替えられませんでした。");
+      });
     });
     els.saveJsonButton.addEventListener("click", () => {
-      saveJson().catch((error) => {
-        if (error?.name === "AbortError") return;
-        console.error(error);
-        alert(`JSONを保存できませんでした。\n\n${fileOperationErrorDetail(error)}`);
-      });
+      startManualJsonSave(saveJson, "JSONを保存できませんでした。");
     });
     els.saveJsonAsButton.addEventListener("click", () => {
-      saveJsonAs().catch((error) => {
-        if (error?.name === "AbortError") return;
-        console.error(error);
-        alert(`JSONを別名保存できませんでした。\n\n${fileOperationErrorDetail(error)}`);
-      });
+      startManualJsonSave(saveJsonAs, "JSONを別名保存できませんでした。");
     });
     els.backupSettingsButton.addEventListener("click", () => {
       chooseBackupDirectory().catch((error) => {
@@ -418,13 +410,18 @@
       });
     });
     els.loadJsonButton.addEventListener("click", () => {
-      chooseJsonFileToLoad().catch((error) => {
-        if (error?.name === "AbortError") return;
-        console.error(error);
-        alert("JSONを読み込めませんでした。");
-      });
+      if (projectSwitchInProgress) return;
+      chooseJsonFileToLoad().catch(reportJsonLoadError);
     });
     els.loadJsonInput.addEventListener("change", loadJsonFile);
+    els.downloadPreviousJsonButton.addEventListener("click", () => {
+      const previous = readPreviousProjectCopy();
+      if (!previous) {
+        els.downloadPreviousJsonButton.hidden = true;
+        return;
+      }
+      downloadBlob(JSON.stringify(previous, null, 2), `${safeFileName(previous.title)}_切替前.json`, "application/json");
+    });
     els.exportTxtButton.addEventListener("click", exportTxt);
     els.exportDocxButton.addEventListener("click", exportDocx);
     els.exportBlankLineInput.addEventListener("change", () => {
@@ -3869,22 +3866,36 @@
     return null;
   }
 
+  function startManualJsonSave(save, errorMessage) {
+    if (projectSwitchInProgress || manualJsonSavePromise) return;
+    manualJsonSavePromise = save().catch((error) => {
+      if (error?.name === "AbortError") return;
+      console.error(error);
+      alert(`${errorMessage}\n\n${fileOperationErrorDetail(error)}`);
+    }).finally(() => {
+      manualJsonSavePromise = null;
+    });
+  }
+
   async function saveJson() {
     syncProjectTitleFromInput();
     normalizeProject();
     const currentHandle = await getRememberedJsonSaveHandle();
     if (!currentHandle) {
-      await saveJsonAs();
+      await saveJsonInSelectedFolder(null, { allowReconnect: true });
       return;
     }
     if (!(await requestHandleWritePermission(currentHandle))) return;
-    await saveJsonToHandle(currentHandle, currentHandle, false);
+    await saveJsonToHandle(currentHandle, currentHandle);
   }
 
   async function saveJsonAs() {
     syncProjectTitleFromInput();
     normalizeProject();
-    const previousHandle = await getRememberedJsonSaveHandle();
+    await saveJsonInSelectedFolder(await getRememberedJsonSaveHandle());
+  }
+
+  async function saveJsonInSelectedFolder(previousHandle, { allowReconnect = false } = {}) {
     const fileName = `${safeFileName(project.title)}.json`;
 
     if (!window.showDirectoryPicker) {
@@ -3895,12 +3906,16 @@
       return;
     }
 
-    const handle = await createNewJsonFileHandle(fileName, previousHandle);
-    if (!handle) return;
-    await saveJsonToHandle(handle, previousHandle, Boolean(previousHandle));
+    const suggestedName = allowReconnect ? loadedJsonSourceFileIdentity?.name || fileName : fileName;
+    const selected = await chooseJsonSaveTarget(suggestedName, previousHandle, allowReconnect);
+    if (!selected) return;
+    await saveJsonToHandle(selected.handle, previousHandle, {
+      isSaveAsNewProject: Boolean(previousHandle),
+      reconnect: selected.reconnect,
+    });
   }
 
-  async function saveJsonToHandle(handle, previousHandle, isSaveAsNewProject) {
+  async function saveJsonToHandle(handle, previousHandle, { isSaveAsNewProject = false, reconnect = false } = {}) {
     clearTimeout(jsonAutoSaveTimer);
     jsonAutoSaveTimer = 0;
     jsonAutoSaveQueued = false;
@@ -3908,7 +3923,7 @@
 
     const targetCheck = await inspectJsonSaveTarget(handle);
     const sameAsPreviousHandle = await areSameFileHandles(handle, previousHandle);
-    if (!(await approveManualJsonTarget(targetCheck, handle.name, previousHandle, sameAsPreviousHandle))) return;
+    if (!(await approveManualJsonTarget(targetCheck, handle.name, previousHandle, sameAsPreviousHandle, reconnect))) return;
     if (!(await createManualBackupBeforeWrite(targetCheck, handle, previousHandle))) return;
 
     if (isSaveAsNewProject) project.projectId = createProjectId();
@@ -3938,7 +3953,7 @@
     return false;
   }
 
-  async function createNewJsonFileHandle(suggestedName, previousHandle) {
+  async function chooseJsonSaveTarget(suggestedName, previousHandle, allowReconnect) {
     const options = { id: JSON_SAVE_DIRECTORY_PICKER_ID, mode: "readwrite" };
     if (previousHandle) options.startIn = previousHandle;
 
@@ -3952,25 +3967,30 @@
     }
 
     const enteredName = prompt(
-      "新しく作成するJSONファイル名を入力してください。\n既存ファイルと同じ名前は使用できません。",
+      allowReconnect
+        ? "保存するJSONのファイル名を入力してください。\n元のJSONを保存先に戻す場合は、そのファイル名を指定してください。"
+        : "新しく作成するJSONファイル名を入力してください。\n既存ファイルと同じ名前は使用できません。",
       suggestedName,
     );
     if (enteredName === null) return null;
-    const fileName = normalizeJsonFileName(enteredName);
+    const sourceName = allowReconnect ? loadedJsonSourceFileIdentity?.name : null;
+    const fileName = enteredName === sourceName ? sourceName : normalizeJsonFileName(enteredName);
     if (!fileName) {
       alert("ファイル名を入力してください。");
       return null;
     }
 
     try {
-      await directoryHandle.getFileHandle(fileName);
+      const existingHandle = await directoryHandle.getFileHandle(fileName);
+      if (allowReconnect) return { handle: existingHandle, reconnect: true };
       setSaveState("上書きを防止しました（同名ファイルが既にあります）", { warning: "overwrite-blocked" });
       alert(`「${fileName}」は既に存在します。既存ファイルは上書きできません。別の名前を指定してください。`);
       return null;
     } catch (error) {
       if (error?.name !== "NotFoundError") throw error;
     }
-    return directoryHandle.getFileHandle(fileName, { create: true });
+    const handle = await directoryHandle.getFileHandle(fileName, { create: true });
+    return { handle, reconnect: false };
   }
 
   function normalizeJsonFileName(value) {
@@ -4022,8 +4042,8 @@
     };
   }
 
-  async function approveManualJsonTarget(targetCheck, fileName, previousHandle, sameAsPreviousHandle) {
-    if (targetCheck.status === "empty") return true;
+  async function approveManualJsonTarget(targetCheck, fileName, previousHandle, sameAsPreviousHandle, reconnect) {
+    if (targetCheck.status === "empty" && !reconnect) return true;
     if (previousHandle && !sameAsPreviousHandle) {
       setSaveState("上書きを防止しました（現在の保存先とは別の既存ファイルです）", { warning: "overwrite-blocked" });
       alert(
@@ -4040,7 +4060,7 @@
       );
       return false;
     }
-    if (targetCheck.status === "invalid") {
+    if (targetCheck.status === "invalid" || targetCheck.status === "empty") {
       setSaveState("上書きを防止しました（台本JSONではありません）", { warning: "overwrite-blocked" });
       alert(`「${fileName}」は台本エディタのJSONとして確認できないため、上書きを中止しました。`);
       return false;
@@ -4052,6 +4072,14 @@
       sameFileIdentity(targetCheck.fileIdentity, loadedJsonSourceFileIdentity);
     if (targetCheck.status === "same-project") {
       if (sameAsPreviousHandle || (!previousHandle && isLoadedSource)) return true;
+      if (reconnect && !loadedJsonSourceFileIdentity) {
+        const approved = confirm(
+          `「${fileName}」は開いている台本と同じ台本IDです。\n\n` +
+            "このファイルに現在の内容を上書きし、自動保存先に設定しますか？",
+        );
+        if (!approved) setSaveState("JSON保存先の再設定を中止しました");
+        return approved;
+      }
       setSaveState("上書きを防止しました（読み込んだ元ファイルとして確認できません）", { warning: "overwrite-blocked" });
       alert(
         `「${fileName}」は現在の保存先または読み込んだ元ファイルとして確認できないため、上書きを中止しました。`,
@@ -4113,11 +4141,7 @@
     jsonAutoSaveTargetVersion += 1;
     lastJsonSaveHandle = handle;
     lastJsonSaveHandleLoaded = true;
-    try {
-      await writeFileHandle(JSON_SAVE_HANDLE_KEY, handle);
-    } catch (error) {
-      console.warn("JSON保存先を永続化できませんでした。", error);
-    }
+    await persistJsonSaveHandle(handle);
   }
 
   async function forgetRememberedJsonSaveHandle() {
@@ -4128,11 +4152,14 @@
     lastJsonSaveHandle = null;
     lastJsonSaveHandleLoaded = true;
     setSaveState("JSON自動保存先は未設定です", { notify: false });
-    try {
-      await deleteFileHandle(JSON_SAVE_HANDLE_KEY);
-    } catch (error) {
-      console.warn("古いJSON保存先を削除できませんでした。", error);
-    }
+    await persistJsonSaveHandle(null);
+  }
+
+  function persistJsonSaveHandle(handle) {
+    jsonSaveHandleWriteChain = jsonSaveHandleWriteChain
+      .then(() => handle ? writeFileHandle(JSON_SAVE_HANDLE_KEY, handle) : deleteFileHandle(JSON_SAVE_HANDLE_KEY))
+      .catch((error) => console.warn("JSON保存先の記録を更新できませんでした。", error));
+    return jsonSaveHandleWriteChain;
   }
 
   async function getRememberedBackupDirectoryHandle() {
@@ -4283,18 +4310,18 @@
 
     const directoryHandle = await getRememberedBackupDirectoryHandle();
     if (!directoryHandle) return { status: "no-target" };
-    const permission = await queryHandleWritePermission(directoryHandle);
-    if (permission !== "granted") {
-      setBackupState(`バックアップの再設定が必要: ${directoryHandle.name}`, { warning: "permission", notify: true });
-      return { status: "permission-required" };
-    }
-
-    const dataText = JSON.stringify(snapshot, null, 2);
-    const writeTask = backupWriteChain
-      .catch(() => undefined)
-      .then(() => writeProjectBackup(directoryHandle, projectId, projectTitle, reason, dataText));
-    backupWriteChain = writeTask.catch(() => undefined);
     try {
+      const permission = await queryHandleWritePermission(directoryHandle);
+      if (permission !== "granted") {
+        setBackupState(`バックアップの再設定が必要: ${directoryHandle.name}`, { warning: "permission", notify: true });
+        return { status: "permission-required" };
+      }
+
+      const dataText = JSON.stringify(snapshot, null, 2);
+      const writeTask = backupWriteChain
+        .catch(() => undefined)
+        .then(() => writeProjectBackup(directoryHandle, projectId, projectTitle, reason, dataText));
+      backupWriteChain = writeTask.catch(() => undefined);
       return await writeTask;
     } catch (error) {
       console.warn("世代バックアップを作成できませんでした。", error);
@@ -4372,14 +4399,30 @@
         return;
       }
       const request = window.indexedDB.open(FILE_HANDLE_DB_NAME, 1);
+      let expired = false;
+      const timeout = window.setTimeout(() => {
+        expired = true;
+        reject(new Error("ファイル保存先の情報を読み込めませんでした。"));
+      }, FILE_HANDLE_OPEN_TIMEOUT);
       request.onupgradeneeded = () => {
+        if (expired) {
+          request.transaction.abort();
+          return;
+        }
         const database = request.result;
         if (!database.objectStoreNames.contains(FILE_HANDLE_STORE_NAME)) {
           database.createObjectStore(FILE_HANDLE_STORE_NAME);
         }
       };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        clearTimeout(timeout);
+        if (expired) request.result.close();
+        else resolve(request.result);
+      };
+      request.onerror = () => {
+        clearTimeout(timeout);
+        reject(request.error);
+      };
     });
   }
 
@@ -4430,7 +4473,7 @@
   }
 
   async function chooseJsonFileToLoad() {
-    if (!window.showOpenFilePicker) {
+    if (window.location.protocol === "file:" || !window.showOpenFilePicker) {
       els.loadJsonInput.click();
       return;
     }
@@ -4445,56 +4488,153 @@
         },
       ],
     };
-    const currentHandle = await getRememberedJsonSaveHandle();
-    if (currentHandle) options.startIn = currentHandle;
-
-    const [handle] = await window.showOpenFilePicker(options);
-    if (!handle) return;
-    const file = await handle.getFile();
-    if (typeof handle.requestPermission === "function") {
-      const permission = await queryHandleWritePermission(handle);
-      if (permission !== "granted") await handle.requestPermission({ mode: "readwrite" });
+    // Open the picker within the click's user activation. The previous handle is optional.
+    if (lastJsonSaveHandle) options.startIn = lastJsonSaveHandle;
+    let handle;
+    try {
+      [handle] = await window.showOpenFilePicker(options);
+    } catch (error) {
+      if (error?.name === "AbortError") return;
+      console.warn("ファイル選択を通常の入力に切り替えます。", error);
+      els.loadJsonInput.click();
+      return;
     }
-    await loadJsonProject(file, handle);
+    // The file can be read while write permission is still unset. JSON Save can request it later.
+    if (handle) await loadJsonProject(await handle.getFile(), handle);
   }
 
   function loadJsonFile(event) {
     const file = event.target.files?.[0];
     if (!file) return;
     loadJsonProject(file, null)
-      .catch((error) => {
-        alert("JSONを読み込めませんでした。");
-        console.error(error);
-      })
+      .catch(reportJsonLoadError)
       .finally(() => {
         els.loadJsonInput.value = "";
       });
   }
 
+  function reportJsonLoadError(error) {
+    console.error(error);
+    let message = "JSONを読み込めませんでした。台本エディタで保存したJSONを選んでください。";
+    if (error?.name === "NotReadableError") {
+      message = "ファイルを読み取れませんでした。ローカルに保存したJSONを選び直してください。";
+    } else if (error?.name === "QuotaExceededError") {
+      message = "ブラウザの保存容量が足りないため、今の台本を保持しました。先に「JSON保存」で控えを保存してください。";
+    }
+    updateStatusNotice(els.loadJsonState, els.loadJsonButton, message, { warning: "load-failed" });
+  }
+
+  function readSelectedJsonFile(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      const timeout = window.setTimeout(() => reader.abort(), JSON_READ_TIMEOUT);
+      reader.onloadend = () => clearTimeout(timeout);
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.onabort = () => reject(new DOMException("ファイルの読み取りが時間内に完了しませんでした。", "NotReadableError"));
+      reader.readAsText(file);
+    });
+  }
+
   async function loadJsonProject(file, fileHandle) {
-    const rawProject = JSON.parse(await file.text());
+    updateStatusNotice(els.loadJsonState, els.loadJsonButton, `読み込み中: ${file.name}`, { notify: false });
+    const rawProject = JSON.parse(await readSelectedJsonFile(file));
+    if (!Array.isArray(rawProject?.sections)) throw new Error("台本JSONにセクションがありません。");
     const nextProject = hydrateProject(rawProject);
-    const nextSourceFingerprint = jsonDataFingerprint(rawProject);
-    if (!(await saveCurrentProjectBeforeSwitch())) return;
+    updateStatusNotice(els.loadJsonState, els.loadJsonButton, `切り替え準備中: ${file.name}`, { notify: false });
+    const switched = await switchProject(nextProject, { file, fileHandle, sourceFingerprint: jsonDataFingerprint(rawProject) });
+    updateStatusNotice(
+      els.loadJsonState,
+      els.loadJsonButton,
+      switched ? `「${file.name}」を読み込みました。` : `読み込みを終了しました: ${file.name}`,
+      { notify: Boolean(switched) },
+    );
+  }
 
-    clearTimeout(backupTimer);
-    backupTimer = 0;
-    project = nextProject;
-    loadedJsonSourceFingerprint = nextSourceFingerprint;
-    loadedJsonSourceFileIdentity = fileIdentityFromFile(file);
-    activeSectionId = project.activeSectionId || project.sections[0].id;
-    allSectionsVisible = false;
-    activeSpeakerFilter = "";
-    selectedLineIds.clear();
-    lineSelectionAnchorId = "";
-    lineDeleteUndoStack = [];
-    focusedLineId = "";
+  function confirmProjectSwitch(file, message, action) {
+    if (!file) return window.confirm(message);
+    const dialog = els.loadJsonConfirmDialog;
+    els.loadJsonConfirmMessage.textContent = `「${file.name}」を開きます。\n\n${message}`;
+    els.loadJsonContinue.textContent = action;
+    dialog.returnValue = "cancel";
+    dialog.showModal();
+    return new Promise((resolve) => {
+      dialog.addEventListener("close", () => resolve(dialog.returnValue === "open"), { once: true });
+    });
+  }
 
-    await forgetRememberedJsonSaveHandle();
-    if (fileHandle) await rememberJsonSaveHandle(fileHandle);
-    normalizeProject();
-    renderAll();
-    scheduleSave();
+  function readPreviousProjectCopy() {
+    try {
+      return JSON.parse(localStorage.getItem(PREVIOUS_PROJECT_STORAGE_KEY));
+    } catch (error) {
+      console.warn("切替前の台本の控えを読み込めませんでした。", error);
+      return null;
+    }
+  }
+
+  function preserveLocalProjectBeforeImport(nextProject) {
+    const previousCopy = localStorage.getItem(PREVIOUS_PROJECT_STORAGE_KEY);
+    const outgoingProject = projectForSave();
+    localStorage.setItem(PREVIOUS_PROJECT_STORAGE_KEY, JSON.stringify(outgoingProject));
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextProject));
+    } catch (error) {
+      if (previousCopy === null) localStorage.removeItem(PREVIOUS_PROJECT_STORAGE_KEY);
+      else localStorage.setItem(PREVIOUS_PROJECT_STORAGE_KEY, previousCopy);
+      throw error;
+    }
+    els.downloadPreviousJsonButton.hidden = false;
+    if (backupDirectoryHandle) {
+      createProjectBackup({ data: outgoingProject, force: true, reason: "台本切替前" }).catch((error) => {
+        console.warn("切り替え前のバックアップを作成できませんでした。", error);
+      });
+    }
+  }
+
+  async function switchProject(nextProject, { file = null, fileHandle = null, sourceFingerprint = "" } = {}) {
+    if (projectSwitchInProgress) return;
+    projectSwitchInProgress = true;
+    try {
+      if (manualJsonSavePromise) await manualJsonSavePromise;
+      if (
+        fileHandle && nextProject.projectId === project.projectId &&
+        await areSameFileHandles(fileHandle, await getRememberedJsonSaveHandle())
+      ) {
+        setSaveState(`現在開いている台本です: ${fileHandle.name}`, { preserveWarning: true });
+        return;
+      }
+      if (file && window.location.protocol === "file:") {
+        preserveLocalProjectBeforeImport(nextProject);
+      } else if (!(await saveCurrentProjectBeforeSwitch(file))) {
+        return;
+      }
+
+      clearTimeout(backupTimer);
+      backupTimer = 0;
+      if (fileHandle) {
+        rememberJsonSaveHandle(fileHandle);
+        setSaveState(`JSON自動保存先: ${fileHandle.name}`, { notify: false });
+      } else {
+        forgetRememberedJsonSaveHandle();
+      }
+      project = nextProject;
+      loadedJsonSourceFingerprint = sourceFingerprint;
+      loadedJsonSourceFileIdentity = fileIdentityFromFile(file);
+      activeSectionId = project.activeSectionId || project.sections[0].id;
+      allSectionsVisible = false;
+      activeSpeakerFilter = "";
+      els.sectionSearch.value = "";
+      selectedLineIds.clear();
+      lineSelectionAnchorId = "";
+      lineDeleteUndoStack = [];
+      focusedLineId = "";
+      normalizeProject();
+      renderAll();
+      scheduleSave();
+      return true;
+    } finally {
+      projectSwitchInProgress = false;
+    }
   }
 
   function exportTxt() {
@@ -5269,6 +5409,7 @@
 
   function markSavePending() {
     clearTimeout(saveTimer);
+    saveTimer = 0;
     hasPendingSave = true;
     setSaveState("未保存の入力があります", { notify: false, preserveWarning: true });
   }
@@ -5347,6 +5488,7 @@
 
     if (targetVersion !== jsonAutoSaveTargetVersion) return { status: "target-changed" };
     const targetCheck = await inspectJsonSaveTarget(handle);
+    if (targetVersion !== jsonAutoSaveTargetVersion) return { status: "target-changed" };
     if (targetCheck.status === "different-project") {
       setSaveState(`上書き防止: ${handle.name} は別の台本です（JSON保存で保存先を変更してください）`, { warning: "different-project" });
       return { status: "different-project" };
@@ -5366,7 +5508,7 @@
     return { status: "saved" };
   }
 
-  async function saveCurrentProjectBeforeSwitch() {
+  async function saveCurrentProjectBeforeSwitch(file) {
     while (true) {
       if (hasPendingSave) saveProjectNow();
 
@@ -5378,22 +5520,41 @@
       clearTimeout(jsonAutoSaveTimer);
       jsonAutoSaveTimer = 0;
       jsonAutoSaveQueued = false;
-      const result = await startJsonAutoSave();
-      if (hasPendingSave || saveTimer || jsonAutoSaveQueued || jsonAutoSaveTimer) continue;
-      if (result?.status === "saved") {
-        const backupResult = await createProjectBackup({ force: true, reason: "台本切替前" });
-        if (backupResult.status === "saved" || backupResult.status === "no-target") return true;
-        return confirm(
-          "JSONは保存できましたが、切り替え前バックアップを作成できませんでした。\n\n" +
-            "バックアップなしで切り替えますか？",
-        );
-      }
-      if (result?.status === "no-target") {
+      const outgoingProject = project;
+      const updatedAt = project.updatedAt;
+      const targetVersion = jsonAutoSaveTargetVersion;
+      // An import can protect the current script with a download while file handles are still being restored.
+      const result = !file || lastJsonSaveHandle ? await startJsonAutoSave() : { status: "no-target" };
+      if (hasPendingSave || jsonAutoSaveQueued || jsonAutoSaveTimer) continue;
+
+      const backupResult = !file || backupDirectoryHandle
+        ? await createProjectBackup({ force: true, reason: "台本切替前" })
+        : { status: "no-target" };
+      const outgoingChanged = () => project !== outgoingProject || project.updatedAt !== updatedAt ||
+        targetVersion !== jsonAutoSaveTargetVersion || hasPendingSave || jsonAutoSavePromise || jsonAutoSaveTimer;
+      if (outgoingChanged()) continue;
+
+      if (backupResult.status === "saved") return true;
+      if (result.status === "saved" && backupResult.status === "no-target") return true;
+      if (result.status === "no-target" && !file) {
         return confirm("現在の内容にはJSON自動保存先がありません。JSON保存せずに切り替えますか？");
       }
 
-      alert("JSON自動保存を完了できないため、切り替えを中止しました。先に「JSON保存」で保存先を再設定してください。");
-      return false;
+      const needsRecovery = result.status !== "saved";
+      const recoveryReason = result.status === "no-target"
+        ? "現在の台本にはJSONの保存先が設定されていません。"
+        : "現在の台本をJSONの保存先に書き込めませんでした。";
+      const message = needsRecovery
+        ? `${recoveryReason}\n\n現在の台本の控え（JSON）をダウンロードして切り替えますか？`
+        : "現在の台本はJSONに保存済みです。世代バックアップを作成できなかったため、バックアップなしで切り替えますか？";
+      const action = needsRecovery ? "控えをダウンロードして開く" : "開く";
+      if (!(await confirmProjectSwitch(file, message, action))) return false;
+      if (outgoingChanged()) continue;
+
+      if (needsRecovery) {
+        downloadBlob(JSON.stringify(projectForSave(), null, 2), `${safeFileName(project.title)}_切替前.json`, "application/json");
+      }
+      return true;
     }
   }
 
